@@ -1,0 +1,158 @@
+blueprint:
+  name: "Auto-restart switch z circuit breaker"
+  description: >
+    Automatycznie włącza switch po nieoczekiwanym wyłączeniu.
+    Po przekroczeniu limitu prób w oknie czasowym zatrzymuje
+    ponowne włączanie i wysyła alert na Telegram.
+
+    Wymagane helpery (utwórz osobno dla każdego urządzenia):
+      - Counter (np. counter.led_jadalnia_restarts)
+      - Timer (np. timer.led_jadalnia_window)
+  domain: automation
+  input:
+    switch_entity:
+      name: "Encja switch"
+      description: "Switch do monitorowania i automatycznego restartu"
+      selector:
+        entity:
+          domain: switch
+    off_delay:
+      name: "Opóźnienie (sekundy)"
+      description: "Jak długo switch musi być wyłączony zanim nastąpi auto-restart"
+      default: 30
+      selector:
+        number:
+          min: 5
+          max: 300
+          unit_of_measurement: "s"
+          mode: slider
+    max_retries:
+      name: "Maks. liczba prób"
+      description: "Ile razy auto-restart zanim wstrzymanie"
+      default: 3
+      selector:
+        number:
+          min: 1
+          max: 10
+          mode: slider
+    retry_window_minutes:
+      name: "Okno czasowe (minuty)"
+      description: "Czas po którym licznik prób się resetuje (liczy od ostatniego incydentu)"
+      default: 5
+      selector:
+        number:
+          min: 1
+          max: 30
+          unit_of_measurement: "min"
+          mode: slider
+    counter_entity:
+      name: "Helper: Counter"
+      description: "Counter helper do śledzenia prób restartu (utwórz w Settings → Helpers)"
+      selector:
+        entity:
+          domain: counter
+    timer_entity:
+      name: "Helper: Timer"
+      description: "Timer helper dla okna czasowego (utwórz w Settings → Helpers)"
+      selector:
+        entity:
+          domain: timer
+    telegram_entity:
+      name: "Telegram notify entity"
+      description: "Entity ID bota Telegram"
+      selector:
+        entity:
+          domain: notify
+    device_name:
+      name: "Nazwa urządzenia"
+      description: "Przyjazna nazwa do powiadomień (np. 'Sterownik LED jadalnia')"
+      default: "Switch"
+      selector:
+        text:
+
+# Potrzebne do template w event trigger
+trigger_variables:
+  _timer_entity: !input timer_entity
+
+triggers:
+  # Trigger 1: Switch się wyłączył i jest off przez X sekund
+  - trigger: state
+    entity_id: !input switch_entity
+    from: "on"
+    to: "off"
+    for:
+      seconds: !input off_delay
+    id: switch_off
+
+  # Trigger 2: Timer się skończył → reset licznika
+  - trigger: event
+    event_type: timer.finished
+    event_data:
+      entity_id: "{{ _timer_entity }}"
+    id: timer_done
+
+# Zmienne dostępne w szablonach Jinja2
+variables:
+  counter_entity: !input counter_entity
+  max_retries: !input max_retries
+  retry_window_minutes: !input retry_window_minutes
+  device_name: !input device_name
+  telegram_entity: !input telegram_entity
+
+conditions: []
+
+actions:
+  - choose:
+      # ─── Switch się wyłączył ───
+      - conditions:
+          - condition: trigger
+            id: switch_off
+        sequence:
+          - choose:
+              # Licznik < limit → włącz ponownie
+              - conditions:
+                  - condition: template
+                    value_template: >-
+                      {{ states(counter_entity) | int(0) < max_retries | int }}
+                sequence:
+                  - action: counter.increment
+                    target:
+                      entity_id: !input counter_entity
+                  - action: timer.start
+                    target:
+                      entity_id: !input timer_entity
+                    data:
+                      duration:
+                        minutes: !input retry_window_minutes
+                  - action: telegram_bot.send_message
+                    data:
+                      entity_id:
+                        - "{{ telegram_entity }}"
+                      message: >-
+                        🔄 {{ device_name }} — automatyczne włączenie
+                        (próba {{ states(counter_entity) | int(0) }}/{{ max_retries }}).
+                  - action: switch.turn_on
+                    target:
+                      entity_id: !input switch_entity
+
+            # Licznik >= limit → STOP + alert
+            default:
+              - action: telegram_bot.send_message
+                data:
+                  entity_id:
+                    - "{{ telegram_entity }}"
+                  message: >-
+                    ⚠️ {{ device_name }} wyłączył się {{ max_retries }} razy
+                    w ciągu {{ retry_window_minutes }} min.
+                    Automatyczne włączanie WSTRZYMANE — sprawdź instalację!
+
+      # ─── Timer się skończył → reset licznika ───
+      - conditions:
+          - condition: trigger
+            id: timer_done
+        sequence:
+          - action: counter.reset
+            target:
+              entity_id: !input counter_entity
+
+mode: single
